@@ -39,6 +39,8 @@ type Schedule = { id: string; deliverAt: number; expiresAt: number; envelope: Se
 type EventExecution = { id: string; status: 'accepted' | 'running' | 'completed' | 'failed' | 'discarded';
   attempts: number; route: AgentEventRoute; createdAt: number; updatedAt: number; leaseId?: string;
   delegationIds?: string[] };
+const isTerminalEvent = (status: EventExecution['status'] | undefined) =>
+  status === 'completed' || status === 'failed' || status === 'discarded';
 type DelegationJob = {
   jobId: string; eventId: string; taskPath: string; createdAt: number;
   status: 'accepted' | 'ready' | 'failed';
@@ -213,22 +215,30 @@ export class AgentConnection implements DurableObject {
     return [...all.values()].filter((entry) => entry.cursor > cursor).slice(0, limit);
   }
 
-  private async ack(direction: Direction, cursor: number): Promise<void> {
-    await this.state.storage.transaction(async (tx) => {
+  private async ack(direction: Direction, cursor: number, deferBlocked = false) {
+    return this.state.storage.transaction(async (tx) => {
       const last = await tx.get<number>(`sequence:${direction}`) || 0;
-      if (cursor < 0 || cursor > last) throw new Error('invalid cursor');
+      if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > last) throw new Error('invalid cursor');
       const previous = await tx.get<number>(`ack:${direction}`) || 0;
-      if (cursor <= previous) return;
-      await tx.put(`ack:${direction}`, cursor);
+      if (cursor <= previous) return { acknowledgedCursor: previous, advanced: false };
       const queued = await tx.list<QueuedEnvelope>({ prefix: `queue:${direction}:` });
+      let acknowledgedCursor = cursor;
+      let blockedBy: { eventId: string; cursor: number; status: string } | undefined;
       for (const [key, entry] of queued) {
         if (entry.cursor > cursor) continue;
         if (direction === 'agent' && entry.envelope.kind === 'event') {
           const execution = await tx.get<EventExecution>(`event:${entry.envelope.id}`);
-          if (execution?.status !== 'completed') throw new Error('event execution incomplete');
+          if (!isTerminalEvent(execution?.status)) {
+            if (!deferBlocked) throw new Error('event execution incomplete');
+            acknowledgedCursor = entry.cursor - 1;
+            blockedBy = { eventId: entry.envelope.id, cursor: entry.cursor, status: execution?.status || 'unknown' };
+            break;
+          }
         }
         await tx.delete(key);
       }
+      if (acknowledgedCursor > previous) await tx.put(`ack:${direction}`, acknowledgedCursor);
+      return { acknowledgedCursor, advanced: acknowledgedCursor > previous, blockedBy };
     });
   }
 
@@ -519,7 +529,7 @@ export class AgentConnection implements DurableObject {
           return json(await this.state.storage.transaction(async (tx) => {
             const execution = await tx.get<EventExecution>(key);
             if (!execution) throw new Error('unknown event');
-            if (execution.status === 'completed' || execution.status === 'discarded') return execution;
+            if (isTerminalEvent(execution.status)) return execution;
             if (execution.status === 'running' && execution.updatedAt + EVENT_LEASE_MS > Date.now()) {
               return { ...execution, claimed: false, retryAfterMs: execution.updatedAt + EVENT_LEASE_MS - Date.now() };
             }
@@ -543,7 +553,7 @@ export class AgentConnection implements DurableObject {
           const result = await this.state.storage.transaction(async (tx) => {
             const execution = await tx.get<EventExecution>(key);
             if (!execution) throw new Error('unknown event');
-            if (execution.status === 'completed' || execution.status === 'discarded') return execution;
+            if (isTerminalEvent(execution.status)) return execution;
             if (execution.status !== 'running' || execution.leaseId !== body.leaseId
               || !['completed', 'failed'].includes(body.status)) throw new Error('invalid event transition');
             const delegates = await this.eventDelegations(tx, execution);
@@ -677,15 +687,15 @@ export class AgentConnection implements DurableObject {
           return json({ discarded: ids.size, cursor: discarded });
         }
         case 'ack': {
-          await this.ack(body.direction, Number(body.cursor));
-          if (body.direction === 'agent') {
+          const result = await this.ack(body.direction, Number(body.cursor), body.deferBlocked === true);
+          if (body.direction === 'agent' && result.advanced) {
             for (const socket of this.state.getWebSockets()) {
               if (socket.deserializeAttachment()?.kind !== 'agent') continue;
-              try { socket.send(JSON.stringify({ type: 'inbox-acked', cursor: Number(body.cursor) })); }
+              try { socket.send(JSON.stringify({ type: 'inbox-acked', cursor: result.acknowledgedCursor })); }
               catch { /* A reconnect will pull the retained inbox. */ }
             }
           }
-          return json({ ok: true });
+          return json({ ok: true, acknowledgedCursor: result.acknowledgedCursor, blockedBy: result.blockedBy });
         }
         case 'delivery': return json(await this.state.storage.get(`delivery:${body.id}`) || { status: 'unknown' });
         case 'delegate-task': {

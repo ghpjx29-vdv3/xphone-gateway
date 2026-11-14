@@ -152,6 +152,18 @@ class MuseDispatch:
                 attempt["nextAt"] = 0
         self.save()
 
+    def acknowledge(self, item: dict, mcp_call) -> bool:
+        cursor = item["cursor"]
+        result = tool_data(mcp_call, "xphone.ack_inbox", {"cursor": cursor, "deferBlocked": True})
+        blocker = result.get("blockedBy")
+        if blocker:
+            log.info("inbox ack waiting: cursor=%s blocked_cursor=%s event=%s status=%s",
+                     cursor, blocker["cursor"], blocker["eventId"], blocker["status"])
+        if result.get("acknowledgedCursor", cursor) < cursor:
+            return False
+        (self.inbox / f"{item['envelope']['id']}.json").unlink(missing_ok=True)
+        return True
+
     def finish(self, item: dict, record: dict, mcp_call, lease_id: str, batches: list[str],
                reply_text: str, source: str, key: str, temporary: bool, outcome: str | None = None) -> None:
         event_id = record["id"]
@@ -165,8 +177,7 @@ class MuseDispatch:
         self.memory.commit(record["packId"], record["playthroughId"], event_id,
                            record["route"], batches, reply_text[:500], source)
         mcp_call("xphone.finish_event", {"eventId": event_id, "leaseId": lease_id, "status": "completed"})
-        mcp_call("xphone.ack_inbox", {"cursor": item["cursor"]})
-        (self.inbox / f"{event_id}.json").unlink(missing_ok=True)
+        self.acknowledge(item, mcp_call)
         self.state["events"].pop(event_id, None)
         self.save()
         if temporary and key in self.state["sessions"]:
@@ -243,8 +254,8 @@ class MuseDispatch:
             if record["playthroughId"] != playthrough_id or record["packId"] != pack_id:
                 return
             if item["envelope"]["kind"] != "event":
-                mcp_call("xphone.ack_inbox", {"cursor": item["cursor"]})
-                path.unlink(missing_ok=True)
+                if not self.acknowledge(item, mcp_call):
+                    return
                 continue
             attempt = self.state["events"].setdefault(event_id, {"failures": 0, "nextAt": 0})
             if time.time() < attempt["nextAt"]:
@@ -259,14 +270,12 @@ class MuseDispatch:
                     attempt.update({"phase2Started": True, "phase1Batch": first_batch, "step": post_step, "batchId": post_batch})
                     self.save()
             status = tool_data(mcp_call, "xphone.get_event_status", {"eventId": event_id})
-            if status["status"] == "completed":
-                mcp_call("xphone.ack_inbox", {"cursor": item["cursor"]})
-                path.unlink(missing_ok=True)
+            if status["status"] in ("completed", "failed", "discarded"):
                 self.state["events"].pop(event_id, None)
                 self.save()
+                if not self.acknowledge(item, mcp_call):
+                    return
                 continue
-            if status["status"] == "failed" and attempt.get("delegationFailed"):
-                return
             lease_current = (status["status"] == "running" and
                              status["updatedAt"] + EVENT_LEASE_SECONDS * 1000 > time.time() * 1000)
             resume = lease_current and attempt.get("waitingDelegations") and attempt.get("leaseId")
@@ -432,7 +441,8 @@ class MuseDispatch:
                 return
             except FailedDelegations as error:
                 mcp_call("xphone.finish_event", {"eventId": event_id, "leaseId": lease_id, "status": "failed"})
-                attempt.update(delegationFailed=True, waitingDelegations=False)
+                self.acknowledge(item, mcp_call)
+                self.state["events"].pop(event_id, None)
                 self.save()
                 log.warning("muse delegation failed: event=%s status=%s", event_id, error)
                 return

@@ -49,6 +49,27 @@ class MuseDispatchTests(unittest.TestCase):
             return result({"status": self.status})
         return result({"ok": True})
 
+    def test_terminal_failure_waits_for_the_ack_cursor_without_rerunning(self):
+        self.dispatcher.state["events"][self.event_id] = {"nextAt": 0, "failures": 0}
+        replies = iter([
+            {"acknowledgedCursor": 0, "blockedBy": {"eventId": "earlier", "cursor": 1, "status": "running"}},
+            {"acknowledgedCursor": 2},
+        ])
+        self.item["cursor"] = 2
+
+        def mcp(name, args):
+            if name == "xphone.get_event_status":
+                return result({"status": "failed"})
+            self.assertEqual(name, "xphone.ack_inbox")
+            self.assertEqual(args, {"cursor": 2, "deferBlocked": True})
+            return result(next(replies))
+
+        self.dispatcher.dispatch([self.item], mcp, "play", pack_id="pack")
+        self.assertTrue((self.inbox / "event-1.json").exists())
+        self.assertNotIn(self.event_id, self.dispatcher.state["events"])
+        self.dispatcher.dispatch([self.item], mcp, "play", pack_id="pack")
+        self.assertFalse((self.inbox / "event-1.json").exists())
+
     def test_lease_renewal_retries_transient_failures(self):
         calls = []
 

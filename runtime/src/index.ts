@@ -69,7 +69,7 @@ const tools = [
   { name: 'runtime.get_pack_manifest', description: 'Get the pack document and prompt hashes for the gateway local cache. Gateway internal use.', inputSchema: { ...object, properties: {}, required: [] } },
   { name: 'runtime.read_document', description: 'Read one published story document for the gateway local cache. Gateway internal use.', inputSchema: { ...object, properties: { referenceId: string }, required: ['referenceId'] } },
   { name: 'xphone.read_inbox', description: 'Read incoming events from the phone client (user messages, system notifications). Cursor is a monotonically increasing integer for pagination.', inputSchema: { ...object, properties: { cursor: integer, limit: integer }, required: ['cursor'] } },
-  { name: 'xphone.ack_inbox', description: 'Confirm you have processed events up to the given cursor. Unacked events will be redelivered.', inputSchema: { ...object, properties: { cursor: integer }, required: ['cursor'] } },
+  { name: 'xphone.ack_inbox', description: 'Confirm processed events through a cursor. The gateway may defer behind an unfinished event.', inputSchema: { ...object, properties: { cursor: integer, deferBlocked: { type: 'boolean' } }, required: ['cursor'] } },
   { name: 'xphone.open_event_stream', description: 'Mint a one-time ticket to open the real-time event WebSocket connection.', inputSchema: { ...object, properties: {}, required: [] } },
   { name: 'xphone.delegate_task', description: 'Accept a local task document for asynchronous delegation. Pass only its absolute path. Returns a job ID and status; the subagent works independently.', inputSchema: { ...object, properties: { taskPath: string }, required: ['taskPath'] } },
   { name: 'xphone.get_delegation', description: 'Check the status of an accepted delegation by job ID.', inputSchema: { ...object, properties: { jobId: string }, required: ['jobId'] } },
@@ -407,7 +407,8 @@ async function executeTool(name: string, args: any, env: Env, claims: AgentClaim
       return { path: item.path, content };
     }
     case 'xphone.read_inbox': return call(broker, 'pull', { direction: 'agent', cursor: args.cursor, limit: args.limit });
-    case 'xphone.ack_inbox': return call(broker, 'ack', { direction: 'agent', cursor: args.cursor });
+    case 'xphone.ack_inbox': return call(broker, 'ack', { direction: 'agent', cursor: args.cursor,
+      deferBlocked: claims.gateway === true && args.deferBlocked === true });
     case 'xphone.open_event_stream': {
       const ticket = randomId();
       await call(broker, 'agent-ticket', { ticket, jti: claims.jti });
