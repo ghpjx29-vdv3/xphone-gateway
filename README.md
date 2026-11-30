@@ -1,5 +1,7 @@
 # XPhone Gateway
 
+> **Official Website / 官网**: [https://xphone.xenoflex.xyz/](https://xphone.xenoflex.xyz/)
+
 This checkout contains the personal agent gateway, the local XPhone runtime, and the outbound WebSocket connector. Use the `main` branch for deployment.
 
 ## Pair an agent
